@@ -39,7 +39,7 @@ jobs:
           echo "$PATCH_SHA256  /tmp/zh-cn.patch.gz" | sha256sum -c -
           gunzip -c /tmp/zh-cn.patch.gz > /tmp/zh-cn.patch
           cd src
-          git apply --verbose /tmp/zh-cn.patch
+          git apply --verbose /tmp/zh-cn.patch 2>&1 | tail -20
           echo "patched files: $(git status --porcelain | wc -l)"
 
       - name: Install system packages
@@ -49,6 +49,8 @@ jobs:
             qtbase5-dev qtbase5-dev-tools qttranslations5-l10n \
             libgl1-mesa-dev libglu1-mesa-dev libasound2-dev libpulse-dev \
             pkg-config ninja-build xvfb
+          echo "Qt5 cmake dirs:"
+          ls -d /usr/lib/x86_64-linux-gnu/cmake/Qt5* 2>/dev/null
 
       - name: Install CMake
         uses: lukka/get-cmake@latest
@@ -60,18 +62,29 @@ jobs:
 
       - name: Build dependencies via vcpkg
         run: |
+          set -o pipefail
           cd src
-          ../vcpkg/vcpkg install --triplet x64-linux
+          ../vcpkg/vcpkg install --triplet x64-linux 2>&1 | tee ../vcpkg.log | tail -30
+          ls vcpkg_installed/x64-linux/lib | head -20
 
       - name: Configure
         run: |
+          set -o pipefail
           cmake -S src -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake" \
-            -DQt5_DIR=/usr/lib/x86_64-linux-gnu/cmake/Qt5
+            -DVCPKG_TARGET_TRIPLET=x64-linux \
+            -DVCPKG_INSTALLED_DIR="$PWD/src/vcpkg_installed" \
+            -DVCPKG_MANIFEST_MODE=OFF \
+            -DHLAM_BUILD_TYPE=Public \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            2>&1 | tee configure.log
 
       - name: Build
-        run: cmake --build build --parallel
+        run: |
+          set -o pipefail
+          cmake --build build --parallel 2>&1 | tee build.log
 
       - name: Check linkage
         run: |
@@ -94,6 +107,18 @@ jobs:
             exit 1
           fi
           echo "startup ok"
+
+      - name: Report failure details
+        if: failure()
+        run: |
+          for f in configure.log build.log vcpkg.log; do
+            if [ -f "$f" ]; then
+              echo "===== $f ====="
+              grep -inE "error|could not|cannot|failed|no such|not found" "$f" | tail -25
+            fi
+          done
+          msg=$(grep -ihE "cmake error|could not find|could not find a package|no such file|fatal|undefined reference" configure.log build.log 2>/dev/null | tail -6 | tr '\n' '|' | cut -c1-1200)
+          echo "::error title=BuildDiagnostics::$msg"
 
       - name: Assemble portable bundle
         run: |
@@ -130,21 +155,13 @@ jobs:
           tar -czf dist/HalfLifeAssetManager-zh-CN-linux-x86_64.tar.gz -C dist HalfLifeAssetManager-zh-CN-linux-x86_64
           ls -lh dist
 
-      - name: Build DEB package (optional)
-        continue-on-error: true
-        run: |
-          cd build
-          cpack -G DEB
-          mv ./*.deb ../dist/ || true
-          ls -lh ../dist || true
-
-      - name: Upload DEB artifact
+      - name: Upload tarball artifact
         if: always()
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: linux-x64-deb
-          path: dist/*.deb
+          name: linux-x64-zh-cn
+          path: dist/*.tar.gz
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
