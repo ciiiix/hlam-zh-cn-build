@@ -1,0 +1,161 @@
+name: Build Linux (zh-CN)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_URL: https://github.com/SamVanheer/HalfLifeAssetManager.git
+  UPSTREAM_SHA: 4df74a58a50438b8f4b974e04ab9f24fdfcbb811
+  PATCH_URL: https://litter.catbox.moe/5q0hj3.gz
+  PATCH_SHA256: b1ed245ef4416b2171a16e866f35163f7bde9470b83a5496aef16cd65b67a89e
+
+jobs:
+  linux-x64:
+    name: Linux-x64 zh-CN
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Fetch upstream source
+        run: |
+          git clone -q "$UPSTREAM_URL" src
+          cd src
+          git checkout -q "$UPSTREAM_SHA"
+          echo "upstream commit: $(git rev-parse HEAD)"
+
+      - name: Apply zh-CN localization patch
+        run: |
+          set -euo pipefail
+          if [ -f zh-cn.patch.gz.b64 ]; then
+            echo "using in-repo patch"
+            base64 -d zh-cn.patch.gz.b64 > /tmp/zh-cn.patch.gz
+          else
+            echo "downloading patch"
+            curl -fsSL "$PATCH_URL" -o /tmp/zh-cn.patch.gz
+          fi
+          echo "$PATCH_SHA256  /tmp/zh-cn.patch.gz" | sha256sum -c -
+          gunzip -c /tmp/zh-cn.patch.gz > /tmp/zh-cn.patch
+          cd src
+          git apply --verbose /tmp/zh-cn.patch
+          echo "patched files: $(git status --porcelain | wc -l)"
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            qtbase5-dev qtbase5-dev-tools qttranslations5-l10n \
+            libgl1-mesa-dev libglu1-mesa-dev libasound2-dev libpulse-dev \
+            pkg-config ninja-build xvfb
+
+      - name: Install CMake
+        uses: lukka/get-cmake@latest
+
+      - name: Bootstrap vcpkg
+        run: |
+          git clone -q https://github.com/microsoft/vcpkg.git vcpkg
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Build dependencies via vcpkg
+        run: |
+          cd src
+          ../vcpkg/vcpkg install --triplet x64-linux
+
+      - name: Configure
+        run: |
+          cmake -S src -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DQt5_DIR=/usr/lib/x86_64-linux-gnu/cmake/Qt5
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Check linkage
+        run: |
+          ls -lh build/hlam
+          if ldd build/hlam | grep "not found"; then
+            echo "::error::unresolved shared libraries"
+            exit 1
+          fi
+          echo ok
+
+      - name: Headless smoke test
+        run: |
+          set +e
+          timeout 12 xvfb-run -a ./build/hlam > smoke.log 2>&1
+          ec=$?
+          echo "exit code: $ec"
+          head -30 smoke.log
+          if [ "$ec" -ne 0 ] && [ "$ec" -ne 124 ]; then
+            echo "::error::application failed to start"
+            exit 1
+          fi
+          echo "startup ok"
+
+      - name: Assemble portable bundle
+        run: |
+          set -euo pipefail
+          B="dist/HalfLifeAssetManager-zh-CN-linux-x86_64"
+          mkdir -p "$B/bin/translations" "$B/share/applications" "$B/share/icons"
+          cp build/hlam "$B/bin/hlam"
+          strip "$B/bin/hlam" || true
+          for d in /usr/share/qt5/translations /usr/lib/x86_64-linux-gnu/qt5/translations; do
+            if [ -f "$d/qt_zh_CN.qm" ]; then cp "$d/qt_zh_CN.qm" "$B/bin/translations/"; break; fi
+          done
+          cp src/distribution/linux/hlam.desktop "$B/share/applications/" || true
+          cp src/assets/hlam_icon2_golden_finished.png "$B/share/icons/hlam.png" || true
+          printf '%s\n' '#!/bin/sh' 'HERE=$(cd "$(dirname "$0")" && pwd)' 'exec "$HERE/bin/hlam" "$@"' > "$B/run.sh"
+          chmod +x "$B/run.sh"
+          printf '%s\n' \
+            'Half-Life Asset Manager 简体中文版（Linux x86_64）' \
+            '====================================================' \
+            '' \
+            '启动' \
+            '  ./run.sh        或   ./bin/hlam' \
+            '' \
+            '运行依赖（Ubuntu / Debian）' \
+            '  sudo apt install libqt5widgets5 libqt5gui5 libqt5core5a \' \
+            '                   libqt5network5 libqt5opengl5 qt5-gtk-platformtheme \' \
+            '                   qttranslations5-l10n' \
+            '' \
+            '说明' \
+            '  * 界面文本已全部汉化为简体中文，功能与原版一致。' \
+            '  * bin/translations/qt_zh_CN.qm 请勿删除，否则标准按钮会变英文。' \
+            '  * 需要 OpenGL 3.0+；无显卡环境请用 xvfb-run ./run.sh。' \
+            > "$B/README-zh.txt"
+          ls -R dist
+          tar -czf dist/HalfLifeAssetManager-zh-CN-linux-x86_64.tar.gz -C dist HalfLifeAssetManager-zh-CN-linux-x86_64
+          ls -lh dist
+
+      - name: Build DEB package (optional)
+        continue-on-error: true
+        run: |
+          cd build
+          cpack -G DEB
+          mv ./*.deb ../dist/ || true
+          ls -lh ../dist || true
+
+      - name: Upload DEB artifact
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-deb
+          path: dist/*.deb
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v3.0-zh-cn-${{ github.run_number }}
+          name: Half-Life Asset Manager 简体中文版 · Linux x86_64
+          body: |
+            基于上游 HalfLifeAssetManager 4df74a5 的简体中文版，Linux x86_64 构建。
+
+            - 解压后执行 `./run.sh` 即可运行
+            - 运行依赖：libqt5widgets5 libqt5gui5 libqt5core5a libqt5network5 libqt5opengl5 qttranslations5-l10n
+            - 汉化改动 88 个文件，仅涉及界面文本，功能与原版一致
+          files: |
+            dist/*.tar.gz
